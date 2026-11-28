@@ -1,9 +1,12 @@
 name: Read Weekly Table (Tesseract OCR)
 
 on:
+  # รับคำสั่งจากเมนู 3.1 ใน Google Sheets
   repository_dispatch:
     types:
       - trigger-table-ocr
+
+  # กดทดสอบเองจากหน้า GitHub Actions
   workflow_dispatch:
 
 permissions:
@@ -41,10 +44,15 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements-table.txt
 
+      # ใช้ Secrets ชุดเดียวกับระบบเดิม (ocr.yml)
       - name: Run table OCR
         env:
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
           PARENT_FOLDER_ID: ${{ secrets.PARENT_FOLDER_ID }}
           SPREADSHEET_NAME: ${{ secrets.SPREADSHEET_NAME }}
           PYTHONUNBUFFERED: "1"
+          # จากหน้าเว็บ "อัปเดตข้อมูลสัปดาห์": อ่านอย่างเดียว ส่งผลกลับไปให้ตรวจก่อนบันทึก
+          OCR_MODE: ${{ github.event.client_payload.mode }}
+          FILE_ID: ${{ github.event.client_payload.file_id }}
+          REQUEST_ID: ${{ github.event.client_payload.request_id }}
         run: python table_ocr.py
