@@ -1,0 +1,6 @@
+opencv-python-headless
+pytesseract
+numpy
+gspread
+google-auth
+google-api-python-client
