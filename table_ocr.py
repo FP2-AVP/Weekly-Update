@@ -431,33 +431,45 @@ def plan_writes(spreadsheet, records, lei, folder_date, filename):
             skipped.append(r["tab"])
             continue
 
-        # Streak ต่อจากแถวล่าสุดในแท็บ (ถ้ามี) — ไม่ต้องพึ่ง OCR
+        # Streak: ใช้ค่าจาก TradingView (ในรูป) เป็นหลัก เพราะคำนวณจากประวัติทั้งหมด
+        # ถ้าอ่านจากรูปไม่ได้ ค่อยคำนวณต่อจากแถวล่าสุดในชีต
         last = next((row for row in reversed(data) if len(row) >= 14 and num(row[11]) is not None
                      and num(row[13]) is not None), None)
         c20 = compare(r["CLOSE"], r["SMA20"])
         c40 = compare(r["CLOSE"], r["SMA40"])
+        s20, s40 = r["OCR_S20"], r["OCR_S40"]
+        for name, cmp_, seen, col in (("Streak 20", c20, s20, 11), ("Streak 40", c40, s40, 13)):
+            ok_seen = seen is not None and seen != 0 and cmp_ * seen >= 0
+            calc = next_streak(cmp_, int(num(last[col]))) if last else None
+            if not ok_seen:
+                if calc is None:
+                    problems.append(f"{r['tab']}: อ่าน {name} จากรูปไม่ได้ และไม่มีแถวก่อนหน้าในชีต")
+                    break
+                warnings.append(f"{r['tab']}: อ่าน {name} จากรูปไม่ได้ ใช้ค่าที่คำนวณต่อจากชีต ({calc})")
+                value = calc
+            else:
+                value = seen
+                if calc is not None and calc != seen:
+                    warnings.append(f"{r['tab']}: {name} ใช้ค่าจาก TradingView {seen} "
+                                    f"(ต่อจากชีตจะได้ {calc} — แถวเก่าในชีตอาจคลาดเคลื่อน)")
+            if name == "Streak 20":
+                s20 = value
+            else:
+                s40 = value
+        if any(p.startswith(f"{r['tab']}: อ่าน Streak") for p in problems):
+            continue
         if last:
-            s20 = next_streak(c20, int(num(last[11])))
-            s40 = next_streak(c40, int(num(last[13])))
-            for name, calc, seen in (("Streak 20", s20, r["OCR_S20"]), ("Streak 40", s40, r["OCR_S40"])):
-                if seen is not None and seen != calc:
-                    warnings.append(f"{r['tab']}: {name} ในรูป {seen} แต่คำนวณต่อจากชีตได้ {calc} (ใช้ {calc})")
             prev_date = cell_to_date(last[0])
             if prev_date and 4 <= (week_date - prev_date).days <= 10:
-                for name, new, old_v, limit in (("SMA20", r["SMA20"], num(last[8]), 0.06),
-                                                 ("SMA40", r["SMA40"], num(last[9]), 0.04)):
-                    if old_v and abs(new / old_v - 1) > limit:
-                        problems.append(f"{r['tab']}: {name} {new} เปลี่ยนจากสัปดาห์ก่อน ({old_v}) "
+                for name, new_v, old_v, limit in (("SMA20", r["SMA20"], num(last[8]), 0.06),
+                                                   ("SMA40", r["SMA40"], num(last[9]), 0.04)):
+                    if old_v and abs(new_v / old_v - 1) > limit:
+                        problems.append(f"{r['tab']}: {name} {new_v} เปลี่ยนจากสัปดาห์ก่อน ({old_v}) "
                                         f"เกิน {limit:.0%} — น่าจะอ่านตัวเลขผิด")
             prev_close = num(last[5])
             if prev_close and abs((r["CLOSE"] - prev_close) - r["CHANGE"]) > max(0.011, abs(r["CLOSE"]) * 1e-4):
                 warnings.append(f"{r['tab']}: Close สัปดาห์ก่อนในชีต {prev_close} ต่างจากในรูป "
                                 f"({r['CLOSE'] - r['CHANGE']:.4f}) — อาจเป็นการปรับปันผล")
-        else:
-            s20, s40 = r["OCR_S20"], r["OCR_S40"]
-            if s20 is None or s40 is None or (c20 * s20 < 0) or (c40 * s40 < 0):
-                problems.append(f"{r['tab']}: ไม่มีแถวก่อนหน้าในชีต และอ่าน Streak จากรูปไม่ได้")
-                continue
 
         row = [to_serial(week_date), filename, r["OPEN"], r["HIGH"], r["LOW"], r["CLOSE"],
                r["CHANGE"], r["CHANGE_PCT"], r["SMA20"], r["SMA40"],
@@ -470,17 +482,37 @@ def plan_writes(spreadsheet, records, lei, folder_date, filename):
         if ws is None:
             problems.append(f"ไม่พบแท็บ {LEI_TAB}")
         else:
-            months = {(d.year, d.month) for d in (cell_to_date(row[0]) for row in ws.get_all_values()[1:] if row) if d}
+            shown = ws.get_all_values()
+            months = {(d.year, d.month) for d in (cell_to_date(row[0]) for row in shown[1:] if row) if d}
             key = (lei["MONTH"].year, lei["MONTH"].month)
             if key in months:
                 skipped.append(f"LEI {lei['MONTH']:%Y-%m}")
             else:
-                plan.append(("lei", LEI_TAB, ws, [to_serial(lei["MONTH"]), lei["YOY"], lei["DIRECTION"]]))
+                # แถวแรกที่ช่อง Value (B) ว่าง ต่อจากแถวที่มีข้อมูลล่าสุด (ไม่เขียนไปท้ายแถว "-")
+                formulas = ws.get("A1:C", value_render_option="FORMULA")
+                last_filled = max((i for i, row in enumerate(shown) if len(row) > 1 and num(row[1]) is not None),
+                                  default=0)
+                target = last_filled + 2  # เลขแถวในชีต (1-based)
+                frow = formulas[target - 1] if len(formulas) >= target else []
+                cells = {"A": to_serial(lei["MONTH"]), "B": lei["YOY"], "C": lei["DIRECTION"]}
+                for i, col in enumerate("AC"):
+                    idx = 0 if col == "A" else 2
+                    if len(frow) > idx and str(frow[idx]).startswith("="):
+                        cells.pop(col)  # มีสูตรอยู่แล้ว ไม่เขียนทับ
+                plan.append(("lei", LEI_TAB, ws, (target, cells)))
     return plan, skipped, warnings, problems
 
 
 def write(spreadsheet, plan):
     for kind, tab, ws, row in plan:
+        if kind == "lei":
+            target, cells = row
+            for col, value in cells.items():
+                ws.update(range_name=f"{col}{target}", values=[[value]], value_input_option="RAW")
+            if "A" in cells:
+                ws.format(f"A{target}", {"numberFormat": {"type": "DATE", "pattern": "dd/mm/yyyy"}})
+            print(f"LEI: เขียนแถว {target} -> {cells}")
+            continue
         if ws is None:  # สร้างแท็บใหม่ (เฉพาะ CREATABLE_TABS)
             ws = spreadsheet.add_worksheet(tab, rows=1000, cols=len(HEADERS))
             ws.append_row(HEADERS, value_input_option="RAW")
