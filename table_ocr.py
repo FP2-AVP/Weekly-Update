@@ -540,6 +540,9 @@ def summary(lines):
 def run_local(path):
     with open(path, "rb") as f:
         table = parse_table(f.read())
+    if os.environ.get("OCR_MODE") == "preview":
+        print(json.dumps(build_preview(table, table["WEEK_OF"] or "19000101"), ensure_ascii=False, indent=1)[:1500])
+        return 0
     folder_date = table["WEEK_OF"] or "19000101"
     records, problems = check_rows(table, folder_date)
     lei, lei_problem = check_lei(table["LEI"])
@@ -555,12 +558,63 @@ def run_local(path):
     return 0 if not problems and not lei_problem else 1
 
 
+STAGING_TAB = "_STAGING"
+
+
+def build_preview(table, folder_date):
+    """ผลการอ่านสำหรับหน้าเว็บ: ทุกแถว (รวมแถวที่มีปัญหา) + รายการปัญหา — ยังไม่บันทึกลงแท็บ"""
+    records, problems = check_rows(table, folder_date)
+    ok_labels = {r["label"] for r in records}
+    rows = []
+    for (label, tab), r in zip(ASSETS, table["ROWS"]):
+        row = {"label": label, "tab": tab, "week": r.get("WEEK", ""), "ok": label in ok_labels}
+        for k in ("OPEN", "HIGH", "LOW", "CLOSE", "CHANGE", "CHANGE_PCT", "SMA20", "SMA40",
+                  "STREAK20", "STREAK40"):
+            row[k] = to_num(r.get(k))
+        rows.append(row)
+    for label, _ in ASSETS[len(rows):]:
+        rows.append({"label": label, "tab": dict(ASSETS)[label], "ok": False})
+    lei, lei_problem = check_lei(table["LEI"])
+    raw = table["LEI"] or {}
+    return {
+        "week": folder_date, "tableWeek": table["WEEK_OF"], "warning": table["WARNING"],
+        "rows": rows, "problems": problems + ([lei_problem] if lei_problem else []),
+        "lei": {"month": raw.get("AS_OF", ""), "yoy": to_num(raw.get("YOY")),
+                "prevYoy": to_num(raw.get("PREV_YOY")),
+                "direction": lei["DIRECTION"] if lei else ""},
+    }
+
+
+def run_preview(drive, spreadsheet, file_id, request_id):
+    """โหมดของหน้าเว็บ: อ่านรูปที่ระบุ แล้วเขียนผลเป็น JSON ลงแท็บ _STAGING"""
+    try:
+        ws = spreadsheet.worksheet(STAGING_TAB)
+    except Exception:
+        ws = spreadsheet.add_worksheet(STAGING_TAB, rows=5, cols=5)
+    try:
+        meta = drive.files().get(fileId=file_id, fields="id,name,parents").execute()
+        parent = drive.files().get(fileId=meta["parents"][0], fields="name").execute()
+        folder_date = parent["name"] if re.fullmatch(r"\d{8}", parent["name"]) else "19000101"
+        result = build_preview(parse_table(download(drive, file_id)), folder_date)
+        result["fileName"] = meta["name"]
+        status = "done"
+    except Exception as exc:  # ส่งข้อความ error กลับไปให้หน้าเว็บแสดง
+        result, status = {"error": str(exc)}, "error"
+    ws.update(range_name="A1:D1", values=[[json.dumps(result, ensure_ascii=False), status,
+                                            datetime.utcnow().isoformat(), request_id]],
+              value_input_option="RAW")
+    print(f"preview {status}: {request_id}")
+
+
 def main():
     if len(sys.argv) >= 3 and sys.argv[1] == "--local":
         sys.exit(run_local(sys.argv[2]))
 
     drive, gc = google_services()
     spreadsheet = gc.open(os.environ.get("SPREADSHEET_NAME", "Market Analysis"))
+    if os.environ.get("OCR_MODE") == "preview":
+        run_preview(drive, spreadsheet, os.environ["FILE_ID"], os.environ.get("REQUEST_ID", ""))
+        return
     folder_date, image = latest_folder_and_image(drive, os.environ["PARENT_FOLDER_ID"])
     print(f"โฟลเดอร์ล่าสุด: {folder_date}  รูป: {image['name']}")
 
